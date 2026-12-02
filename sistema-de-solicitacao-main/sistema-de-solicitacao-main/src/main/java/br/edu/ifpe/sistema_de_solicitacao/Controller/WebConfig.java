@@ -11,13 +11,17 @@ import org.springframework.web.servlet.config.annotation.WebMvcConfigurer;
 @Configuration
 public class WebConfig implements WebMvcConfigurer {
 
-    @Value("${upload.dir}")
+    @Value("${upload.dir:uploads}")
     private String diretorioUpload;
 
     @Override
     public void addResourceHandlers(ResourceHandlerRegistry registry) {
         Path caminho = Paths.get(diretorioUpload).toAbsolutePath().normalize();
+        String localizacao = caminho.toUri().toString();
+        if (!localizacao.endsWith("/")) {
+            localizacao += "/";
+        }
         registry.addResourceHandler("/imagens/**")
-                .addResourceLocations("file:" + caminho + "/");
+                .addResourceLocations(localizacao);
     }
 }

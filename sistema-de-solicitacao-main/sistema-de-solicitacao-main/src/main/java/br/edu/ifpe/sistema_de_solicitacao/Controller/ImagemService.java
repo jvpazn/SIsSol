@@ -19,7 +19,7 @@ public class ImagemService {
     private static final Set<String> EXTENSOES_PERMITIDAS =
         Set.of(".jpg", ".jpeg", ".png", ".webp");
 
-    @Value("${upload.dir}")
+    @Value("${upload.dir:uploads}")
     private String diretorioUpload;
 
     public String salvarImagem(MultipartFile arquivo) throws IOException {
@@ -33,12 +33,27 @@ public class ImagemService {
         }
 
         String original = arquivo.getOriginalFilename();
-        String extensao = ".jpg";
+        String extensao = null;
         if (original != null && original.contains(".")) {
             extensao = original.substring(original.lastIndexOf(".")).toLowerCase();
+            if (".jfif".equals(extensao)) {
+                extensao = ".jpg";
+            }
         }
-        if (!EXTENSOES_PERMITIDAS.contains(extensao)) {
-            throw new IllegalArgumentException("Formato não permitido: " + extensao);
+
+        if (extensao == null || !EXTENSOES_PERMITIDAS.contains(extensao)) {
+            if ("image/png".equalsIgnoreCase(contentType)) {
+                extensao = ".png";
+            } else if ("image/webp".equalsIgnoreCase(contentType)) {
+                extensao = ".webp";
+            } else if ("image/jpeg".equalsIgnoreCase(contentType)
+                    || "image/jpg".equalsIgnoreCase(contentType)) {
+                extensao = ".jpg";
+            } else {
+                throw new IllegalArgumentException(
+                    "Formato não permitido: " + (extensao != null ? extensao : contentType)
+                );
+            }
         }
 
         Path pasta = Paths.get(diretorioUpload).toAbsolutePath().normalize();
