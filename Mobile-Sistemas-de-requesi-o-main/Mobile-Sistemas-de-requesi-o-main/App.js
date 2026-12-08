@@ -1,15 +1,16 @@
 import { Ionicons } from "@expo/vector-icons";
 import { Picker } from "@react-native-picker/picker";
 import * as ImagePicker from "expo-image-picker";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
   ActivityIndicator,
-  Alert,
+  BackHandler,
   Image,
   KeyboardAvoidingView,
   Modal,
   Platform,
   ScrollView,
+  StatusBar,
   StyleSheet,
   Text,
   TextInput,
@@ -17,9 +18,12 @@ import {
   View,
 } from "react-native";
 
-const API_URL = "http://10.31.37.12:8080/api";
-const BASE_SERVER_URL = "http://10.31.37.12:8080";
+// ---------- Configuração da API (Railway) ----------
 
+const BASE_SERVER_URL = "https://sissol-production.up.railway.app";
+const API_URL = `${BASE_SERVER_URL}/api`;
+
+// Exatamente 8 caracteres, sem espaços, com pelo menos 1 letra, 1 número e 1 caractere especial
 const REGEX_SENHA = /^(?=.*[A-Za-z])(?=.*\d)(?=.*[^A-Za-z0-9\s])\S{8}$/;
 
 const STATUS_OPCOES = [
@@ -57,32 +61,241 @@ const TIPOS_REQUISICAO = [
   { valor: "CONFIGURACAO_VPN", label: "Configuração de VPN" },
 ];
 
-function mostrarAlerta(titulo, mensagem, aoConfirmar) {
-  if (Platform.OS === "web") {
-    window.alert(`${titulo}\n\n${mensagem}`);
-    if (aoConfirmar) aoConfirmar();
-  } else {
-    Alert.alert(
-      titulo,
-      mensagem,
-      aoConfirmar ? [{ text: "OK", onPress: aoConfirmar }] : undefined
-    );
+// ---------- Helpers de Usuário, Imagem e Upload ----------
+
+function resolverUrlImagem(caminho, cacheBust = null) {
+  if (!caminho) return null;
+
+  let urlFinal = caminho;
+  if (
+    !caminho.startsWith("http://") &&
+    !caminho.startsWith("https://") &&
+    !caminho.startsWith("file://") &&
+    !caminho.startsWith("content://") &&
+    !caminho.startsWith("data:image") &&
+    !caminho.startsWith("blob:")
+  ) {
+    urlFinal = caminho.startsWith("/")
+      ? `${BASE_SERVER_URL}${caminho}`
+      : `${BASE_SERVER_URL}/${caminho}`;
   }
+
+  // Evita cache antigo do Android/iOS quando a foto do usuário é atualizada no servidor
+  if (
+    cacheBust &&
+    (urlFinal.startsWith("http://") || urlFinal.startsWith("https://"))
+  ) {
+    const separador = urlFinal.includes("?") ? "&" : "?";
+    return `${urlFinal}${separador}t=${cacheBust}`;
+  }
+
+  return urlFinal;
 }
 
-function resolverUrlImagem(caminho) {
-  if (!caminho) return null;
-  if (
-    caminho.startsWith("http://") ||
-    caminho.startsWith("https://") ||
-    caminho.startsWith("file://") ||
-    caminho.startsWith("data:image")
-  ) {
-    return caminho;
+function extrairExtensaoEMime(asset) {
+  const mime = (asset?.mimeType || "").toLowerCase();
+
+  if (mime === "image/png") return { extensao: "png", mimeType: "image/png" };
+  if (mime === "image/webp") return { extensao: "webp", mimeType: "image/webp" };
+  if (mime === "image/jpeg" || mime === "image/jpg") {
+    return { extensao: "jpg", mimeType: "image/jpeg" };
   }
-  return caminho.startsWith("/")
-    ? `${BASE_SERVER_URL}${caminho}`
-    : `${BASE_SERVER_URL}/${caminho}`;
+
+  const fonte = asset?.fileName || asset?.uri || "";
+  const match = fonte.match(/\.(png|jpe?g|webp)(?:$|\?)/i);
+  if (match) {
+    const ext =
+      match[1].toLowerCase() === "jpeg" ? "jpg" : match[1].toLowerCase();
+    return {
+      extensao: ext,
+      mimeType:
+        ext === "png"
+          ? "image/png"
+          : ext === "webp"
+          ? "image/webp"
+          : "image/jpeg",
+    };
+  }
+
+  return { extensao: "jpg", mimeType: "image/jpeg" };
+}
+
+/**
+ * Envia a foto de perfil de forma compatível com Expo SDK 55–58+.
+ * No Android/iOS, o global fetch do Expo (expo/fetch) rejeita o formato
+ * { uri, name, type } com "Unsupported FormDataPart implementation".
+ * Usar XMLHttpRequest nativo no mobile evita esse erro sem precisar de libs extras.
+ */
+async function uploadFotoPerfil(usuarioId, asset) {
+  const { extensao, mimeType } = extrairExtensaoEMime(asset);
+  const nomeArquivo = `usuario_${usuarioId}.${extensao}`;
+  const url = `${API_URL}/usuarios/${usuarioId}/foto`;
+
+  if (Platform.OS === "web") {
+    const formData = new FormData();
+    if (asset.file) {
+      formData.append("foto", asset.file, nomeArquivo);
+    } else {
+      const respBlob = await fetch(asset.uri);
+      const blob = await respBlob.blob();
+      formData.append("foto", blob, nomeArquivo);
+    }
+
+    const resposta = await fetch(url, {
+      method: "PUT",
+      headers: { Accept: "application/json" },
+      body: formData,
+    });
+
+    const texto = await resposta.text();
+    return { ok: resposta.ok, status: resposta.status, text: texto };
+  }
+
+  // Mobile (Android / iOS): envia multipart via XMLHttpRequest nativo
+  return new Promise((resolve, reject) => {
+    const xhr = new XMLHttpRequest();
+    xhr.open("PUT", url);
+    xhr.setRequestHeader("Accept", "application/json");
+    xhr.timeout = 30000;
+
+    xhr.onload = () => {
+      resolve({
+        ok: xhr.status >= 200 && xhr.status < 300,
+        status: xhr.status,
+        text: xhr.responseText || "",
+      });
+    };
+
+    xhr.onerror = () => {
+      reject(new Error("Falha de rede ao enviar a imagem para o servidor."));
+    };
+
+    xhr.ontimeout = () => {
+      reject(new Error("Tempo esgotado ao enviar a imagem."));
+    };
+
+    const formData = new FormData();
+    formData.append("foto", {
+      uri:
+        Platform.OS === "ios"
+          ? asset.uri.replace("file://", "")
+          : asset.uri,
+      name: nomeArquivo,
+      type: mimeType,
+    });
+
+    xhr.send(formData);
+  });
+}
+
+// Busca o CRADT independentemente da capitalização serializada pelo Jackson (cradt, Cradt, CRADT)
+function obterCradt(usuario) {
+  if (!usuario || typeof usuario !== "object") return null;
+
+  const direto =
+    usuario.cradt ??
+    usuario.Cradt ??
+    usuario.CRADT ??
+    usuario.codigoCradt ??
+    usuario.professor?.cradt ??
+    usuario.professor?.Cradt ??
+    usuario.professor?.CRADT;
+
+  if (direto !== undefined && direto !== null && String(direto).trim() !== "") {
+    return String(direto).trim();
+  }
+
+  const chaveCradt = Object.keys(usuario).find((k) =>
+    k.toLowerCase().includes("cradt")
+  );
+  if (
+    chaveCradt &&
+    usuario[chaveCradt] !== undefined &&
+    usuario[chaveCradt] !== null &&
+    String(usuario[chaveCradt]).trim() !== ""
+  ) {
+    return String(usuario[chaveCradt]).trim();
+  }
+
+  return null;
+}
+
+// Busca a especialidade do técnico em qualquer variação de nome retornada pelo backend
+function obterEspecialidade(usuario) {
+  if (!usuario || typeof usuario !== "object") return null;
+  return (
+    usuario.especialidadeTecnico ||
+    usuario.especialidade ||
+    usuario.Especialidade ||
+    usuario.tecnico?.especialidadeTecnico ||
+    usuario.tecnico?.especialidade ||
+    null
+  );
+}
+
+// Busca o caminho da foto em qualquer variação de nome retornada pelo backend
+function obterFotoUsuario(usuario) {
+  if (!usuario || typeof usuario !== "object") return null;
+  return (
+    usuario.fotoUrl ||
+    usuario.foto ||
+    usuario.imagem ||
+    usuario.fotoPerfil ||
+    null
+  );
+}
+
+// Complementa os dados completos do usuário (como CRADT, turma, especialidade e foto)
+async function buscarDetalhesCompletosUsuario(dadosAtuais) {
+  if (!dadosAtuais) return dadosAtuais;
+  let combinado = { ...dadosAtuais };
+
+  // 1) Tenta buscar pelo endpoint individual /api/usuarios/{id}
+  if (combinado.id) {
+    try {
+      const respId = await fetch(`${API_URL}/usuarios/${combinado.id}`);
+      if (respId.ok) {
+        const json = await respId.json();
+        if (json && typeof json === "object") {
+          combinado = { ...combinado, ...json };
+        }
+      }
+    } catch {
+      // Ignora e tenta pela listagem geral
+    }
+  }
+
+  // 2) Se ainda faltar algum campo específico (como id, nome ou cradt), consulta /api/usuarios
+  const faltaCradt =
+    combinado.tipoUsuario === "PROFESSOR" && !obterCradt(combinado);
+  const faltaTurma =
+    combinado.tipoUsuario === "ALUNO" && !combinado.turma?.nome;
+  const faltaEsp =
+    combinado.tipoUsuario === "TECNICO" && !obterEspecialidade(combinado);
+
+  if (!combinado.id || !combinado.nome || faltaCradt || faltaTurma || faltaEsp) {
+    try {
+      const respLista = await fetch(`${API_URL}/usuarios`);
+      if (respLista.ok) {
+        const lista = await respLista.json();
+        if (Array.isArray(lista)) {
+          const encontrado = lista.find(
+            (u) =>
+              (combinado.id && String(u.id) === String(combinado.id)) ||
+              (combinado.matricula &&
+                String(u.matricula) === String(combinado.matricula))
+          );
+          if (encontrado) {
+            combinado = { ...combinado, ...encontrado };
+          }
+        }
+      }
+    } catch {
+      // Mantém os dados que já possui
+    }
+  }
+
+  return combinado;
 }
 
 function formatarTipoUsuario(tipo) {
@@ -124,13 +337,11 @@ function verificarRequisitosSenha(senha) {
 function extrairData(valor) {
   if (!valor) return null;
 
-  // LocalDate serializado como array: [2026, 11, 12]
   if (Array.isArray(valor)) {
     const [ano, mes, dia] = valor;
     return { ano, mes, dia };
   }
 
-  // "2026-11-12" ou "2026-11-12T00:00:00.000+00:00"
   const m = String(valor).match(/^(\d{4})-(\d{2})-(\d{2})/);
   if (m) return { ano: Number(m[1]), mes: Number(m[2]), dia: Number(m[3]) };
 
@@ -168,6 +379,91 @@ function AppIcon() {
   );
 }
 
+// Avatar reutilizável para exibir a foto do solicitante ao lado do nome
+function AvatarUsuario({ usuario, size = 34 }) {
+  const [erroImagem, setErroImagem] = useState(false);
+  const uri = resolverUrlImagem(obterFotoUsuario(usuario));
+
+  useEffect(() => {
+    setErroImagem(false);
+  }, [uri]);
+
+  const nome = usuario?.nome?.trim() || "";
+  const partes = nome ? nome.split(/\s+/) : [];
+  const iniciais =
+    partes.length >= 2
+      ? `${partes[0][0]}${partes[partes.length - 1][0]}`.toUpperCase()
+      : partes.length === 1
+      ? partes[0].slice(0, 2).toUpperCase()
+      : "";
+
+  return (
+    <View
+      style={[
+        styles.smallAvatar,
+        {
+          width: size,
+          height: size,
+          borderRadius: size / 2,
+        },
+      ]}
+    >
+      {uri && !erroImagem ? (
+        <Image
+          source={{ uri }}
+          style={styles.smallAvatarImage}
+          onError={() => setErroImagem(true)}
+        />
+      ) : iniciais ? (
+        <Text style={[styles.smallAvatarInitials, { fontSize: size * 0.38 }]}>
+          {iniciais}
+        </Text>
+      ) : (
+        <Ionicons name="person" size={size * 0.54} color="#3F6FE5" />
+      )}
+    </View>
+  );
+}
+
+function ToastBanner({ toast, onClose, abaixoDoHeader = false }) {
+  if (!toast) return null;
+
+  const cores = {
+    success: { bg: "#065F46", icon: "checkmark-circle", iconColor: "#34D399" },
+    error: { bg: "#991B1B", icon: "alert-circle", iconColor: "#FCA5A5" },
+    warning: { bg: "#92400E", icon: "warning", iconColor: "#FCD34D" },
+    info: { bg: "#1E293B", icon: "information-circle", iconColor: "#60A5FA" },
+  }[toast.tipo || "info"];
+
+  return (
+    <View
+      style={[
+        styles.toastWrapper,
+        abaixoDoHeader && styles.toastWrapperComHeader,
+      ]}
+      pointerEvents="box-none"
+    >
+      <View style={[styles.toastCard, { backgroundColor: cores.bg }]}>
+        <Ionicons
+          name={cores.icon}
+          size={20}
+          color={cores.iconColor}
+          style={{ marginTop: 1 }}
+        />
+        <View style={{ flex: 1 }}>
+          <Text style={styles.toastTitle}>{toast.titulo}</Text>
+          {!!toast.mensagem && (
+            <Text style={styles.toastMessage}>{toast.mensagem}</Text>
+          )}
+        </View>
+        <TouchableOpacity onPress={onClose} style={styles.toastCloseBtn}>
+          <Ionicons name="close" size={16} color="rgba(255,255,255,0.8)" />
+        </TouchableOpacity>
+      </View>
+    </View>
+  );
+}
+
 function Campo({
   label,
   value,
@@ -177,6 +473,7 @@ function Campo({
   icon,
   multiline = false,
   erro = false,
+  editable = true,
 }) {
   return (
     <View style={styles.fieldContainer}>
@@ -186,27 +483,43 @@ function Campo({
         style={[
           styles.inputContainer,
           multiline && styles.inputContainerMultiline,
+          !editable && styles.inputContainerDisabled,
           erro && styles.inputContainerErro,
         ]}
       >
         <Ionicons
           name={icon}
           size={17}
-          color={erro ? "#DC2626" : "#9AA0A6"}
+          color={erro ? "#DC2626" : !editable ? "#94A3B8" : "#9AA0A6"}
           style={multiline ? styles.inputIconTop : styles.inputIcon}
         />
 
         <TextInput
-          style={[styles.input, multiline && styles.inputMultiline]}
+          style={[
+            styles.input,
+            multiline && styles.inputMultiline,
+            !editable && styles.inputDisabled,
+          ]}
           value={value}
-          onChangeText={onChangeText}
+          onChangeText={editable ? onChangeText : undefined}
           placeholder={placeholder}
           placeholderTextColor="#B7BCC5"
           secureTextEntry={secureTextEntry}
           autoCapitalize="none"
           multiline={multiline}
+          editable={editable}
+          selectTextOnFocus={editable}
           textAlignVertical={multiline ? "top" : "center"}
         />
+
+        {!editable && (
+          <Ionicons
+            name="lock-closed"
+            size={15}
+            color="#94A3B8"
+            style={{ marginRight: 12 }}
+          />
+        )}
       </View>
     </View>
   );
@@ -270,14 +583,14 @@ function RequisitosSenha({ senha }) {
 
 // ---------- Login ----------
 
-function LoginScreen({ onNavigate, onLoginSuccess }) {
+function LoginScreen({ onNavigate, onLoginSuccess, notify }) {
   const [matricula, setMatricula] = useState("");
   const [senha, setSenha] = useState("");
   const [carregando, setCarregando] = useState(false);
 
   const fazerLogin = async () => {
     if (!matricula.trim() || !senha.trim()) {
-      Alert.alert("Atenção", "Preencha a matrícula e a senha!");
+      notify("warning", "Atenção", "Preencha a matrícula e a senha.");
       return;
     }
 
@@ -296,7 +609,6 @@ function LoginScreen({ onNavigate, onLoginSuccess }) {
       });
 
       const resultado = await resposta.text();
-      console.log("Resposta do login:", resultado);
 
       if (resposta.ok) {
         let dadosUsuario = { matricula: matricula.trim() };
@@ -307,39 +619,23 @@ function LoginScreen({ onNavigate, onLoginSuccess }) {
             dadosUsuario = { ...dadosUsuario, ...json };
           }
         } catch {
-          // Caso o backend retorne apenas texto simples no login
+          // Resposta sem JSON
         }
 
-        if (!dadosUsuario.id || !dadosUsuario.nome) {
-          try {
-            const respLista = await fetch(`${API_URL}/usuarios`);
-            if (respLista.ok) {
-              const lista = await respLista.json();
-              if (Array.isArray(lista)) {
-                const encontrado = lista.find(
-                  (u) => String(u.matricula) === String(matricula.trim())
-                );
-                if (encontrado) {
-                  dadosUsuario = { ...dadosUsuario, ...encontrado };
-                }
-              }
-            }
-          } catch (e) {
-            console.log("Não foi possível complementar dados do usuário:", e);
-          }
-        }
+        // Complementa dados completos (CRADT, turma, especialidade, foto)
+        dadosUsuario = await buscarDetalhesCompletosUsuario(dadosUsuario);
 
         onLoginSuccess(dadosUsuario);
         onNavigate("home");
       } else {
-        Alert.alert("Login inválido", "Matrícula ou senha incorretos!");
+        notify("error", "Login inválido", "Matrícula ou senha incorretos.");
       }
     } catch (erro) {
       console.error("Erro ao conectar com o backend:", erro);
-
-      Alert.alert(
+      notify(
+        "error",
         "Erro de conexão",
-        "Não foi possível conectar ao servidor.\n\nVerifique se o Spring Boot está rodando e se o IP está correto."
+        "Não foi possível conectar ao servidor no Railway. Verifique sua internet."
       );
     } finally {
       setCarregando(false);
@@ -379,9 +675,10 @@ function LoginScreen({ onNavigate, onLoginSuccess }) {
           <TouchableOpacity
             style={styles.forgotButton}
             onPress={() =>
-              Alert.alert(
+              notify(
+                "info",
                 "Recuperação de senha",
-                "A função de recuperação de senha ainda não foi implementada."
+                "Procure a coordenação ou equipe de TI para redefinir sua senha."
               )
             }
           >
@@ -414,7 +711,7 @@ function LoginScreen({ onNavigate, onLoginSuccess }) {
 
 // ---------- Cadastro ----------
 
-function CadastroScreen({ onNavigate }) {
+function CadastroScreen({ onNavigate, notify }) {
   const [tipoUsuario, setTipoUsuario] = useState("ALUNO");
   const [nome, setNome] = useState("");
   const [matricula, setMatricula] = useState("");
@@ -440,44 +737,47 @@ function CadastroScreen({ onNavigate }) {
 
   const cadastrarUsuario = async () => {
     if (!nome.trim() || !matricula.trim() || !senha) {
-      Alert.alert("Atenção", "Preencha nome, matrícula e senha!");
+      notify("warning", "Atenção", "Preencha nome, matrícula e senha.");
       return;
     }
 
     const checkSenha = verificarRequisitosSenha(senha);
     if (!checkSenha.valida) {
-      Alert.alert(
+      notify(
+        "error",
         "Senha inválida",
-        "A senha deve ter exatamente 8 caracteres (sem espaços), contendo pelo menos 1 letra, 1 número e 1 caractere especial."
+        "Use exatamente 8 caracteres (sem espaços), com letra, número e caractere especial."
       );
       return;
     }
 
     if (tipoUsuario === "PROFESSOR" && !cradt.trim()) {
-      Alert.alert("Atenção", "Informe o CRADT para cadastrar como professor.");
+      notify("warning", "Atenção", "Informe o CRADT para cadastrar como professor.");
       return;
     }
 
     if (tipoUsuario === "TECNICO" && !especialidade) {
-      Alert.alert(
+      notify(
+        "warning",
         "Atenção",
         "Selecione uma especialidade para cadastrar como técnico."
       );
       return;
     }
 
+    const tipoCadastrado = tipoUsuario;
     const payload = {
       nome: nome.trim(),
       matricula: matricula.trim(),
       senha: senha,
-      tipoUsuario: tipoUsuario,
+      tipoUsuario: tipoCadastrado,
     };
 
-    if (tipoUsuario === "ALUNO") {
+    if (tipoCadastrado === "ALUNO") {
       payload.turmaId = turmaId;
-    } else if (tipoUsuario === "PROFESSOR") {
+    } else if (tipoCadastrado === "PROFESSOR") {
       payload.cradt = cradt.trim();
-    } else if (tipoUsuario === "TECNICO") {
+    } else if (tipoCadastrado === "TECNICO") {
       payload.especialidade = especialidade;
     }
 
@@ -493,7 +793,6 @@ function CadastroScreen({ onNavigate }) {
       });
 
       const resultado = await resposta.text();
-      console.log("Resposta do cadastro:", resultado);
 
       if (resposta.ok) {
         setNome("");
@@ -504,24 +803,26 @@ function CadastroScreen({ onNavigate }) {
         setEspecialidade("SUPORTE_LOCAL");
         setTipoUsuario("ALUNO");
 
-        Alert.alert(
+        notify(
+          "success",
           "Cadastro realizado",
-          `Conta de ${formatarTipoUsuario(tipoUsuario).toLowerCase()} criada com sucesso!`
+          `Conta de ${formatarTipoUsuario(tipoCadastrado).toLowerCase()} criada com sucesso.`
         );
 
         onNavigate("login");
       } else {
-        Alert.alert(
+        notify(
+          "error",
           "Erro no cadastro",
           resultado || "Não foi possível criar a conta."
         );
       }
     } catch (erro) {
       console.error("Erro ao conectar com o backend:", erro);
-
-      Alert.alert(
+      notify(
+        "error",
         "Erro de conexão",
-        "Não foi possível conectar ao servidor.\n\nVerifique se o Spring Boot está rodando."
+        "Não foi possível conectar ao servidor no Railway."
       );
     } finally {
       setCarregando(false);
@@ -592,14 +893,14 @@ function CadastroScreen({ onNavigate }) {
           />
 
           <Campo
-  label="Senha (8 caracteres)"
-  value={senha}
-  onChangeText={setSenha}
-  placeholder="Ex.: Ab1!cd2@"
-  secureTextEntry
-  icon="lock-closed-outline"
-  erro={senha.length > 8}
-/>
+            label="Senha (8 caracteres)"
+            value={senha}
+            onChangeText={setSenha}
+            placeholder="Ex.: Ab1!cd2@"
+            secureTextEntry
+            icon="lock-closed-outline"
+            erro={senha.length > 8}
+          />
 
           <RequisitosSenha senha={senha} />
 
@@ -722,6 +1023,7 @@ function getStatusStyle(status) {
 function CardRequisicao({ item, onPress, podeAnalisar }) {
   const statusStyle = getStatusStyle(item.status);
   const tipo = item.tipo ? item.tipo.replace(/_/g, " ") : "GERAL";
+  const solicitante = item.usuario;
 
   return (
     <TouchableOpacity
@@ -745,13 +1047,18 @@ function CardRequisicao({ item, onPress, podeAnalisar }) {
         {item.descricao || "Sem descrição"}
       </Text>
 
+      <View style={styles.cardAuthorRow}>
+        <AvatarUsuario usuario={solicitante} size={24} />
+        <Text style={styles.cardAuthorName} numberOfLines={1}>
+          {solicitante?.nome || "Usuário"}
+        </Text>
+      </View>
+
       <View style={styles.cardFooter}>
         <Text style={styles.chamadoDate}>{formatarData(item.data)}</Text>
 
         <View style={styles.cardFooterRight}>
-          {podeAnalisar && (
-            <Text style={styles.analisarHint}>Analisar</Text>
-          )}
+          {podeAnalisar && <Text style={styles.analisarHint}>Analisar</Text>}
           <Ionicons name="chevron-forward" size={16} color="#9AA0A6" />
         </View>
       </View>
@@ -793,16 +1100,39 @@ function ColunaRequisicoes({
   );
 }
 
-function HomeScreen({ onNavigate, usuarioLogado, onLogout }) {
+function HomeScreen({
+  onNavigate,
+  usuarioLogado,
+  onLogout,
+  notify,
+  customBackRef,
+}) {
   const [chamados, setChamados] = useState([]);
   const [carregando, setCarregando] = useState(true);
   const [filtroStatus, setFiltroStatus] = useState("TODAS");
 
-  // Modal de detalhes / análise
   const [requisicaoSelecionada, setRequisicaoSelecionada] = useState(null);
   const [statusSelecionado, setStatusSelecionado] = useState("CRIADA");
   const [feedbackTexto, setFeedbackTexto] = useState("");
   const [salvandoAnalise, setSalvandoAnalise] = useState(false);
+
+  // Intercepta o botão Voltar do celular se o modal de análise estiver aberto
+  useEffect(() => {
+    if (!customBackRef) return;
+    customBackRef.current = () => {
+      if (requisicaoSelecionada) {
+        if (!salvandoAnalise) {
+          setRequisicaoSelecionada(null);
+          setFeedbackTexto("");
+        }
+        return true;
+      }
+      return false;
+    };
+    return () => {
+      customBackRef.current = null;
+    };
+  }, [customBackRef, requisicaoSelecionada, salvandoAnalise]);
 
   const podeAnalisar =
     usuarioLogado?.tipoUsuario === "PROFESSOR" ||
@@ -812,19 +1142,64 @@ function HomeScreen({ onNavigate, usuarioLogado, onLogout }) {
     try {
       setCarregando(true);
 
-      const resposta = await fetch(`${API_URL}/requisicoes`);
+      const [resReq, resUsu] = await Promise.allSettled([
+        fetch(`${API_URL}/requisicoes`),
+        fetch(`${API_URL}/usuarios`),
+      ]);
 
-      if (resposta.ok) {
-        const dados = await resposta.json();
-        console.log("Requisições recebidas:", dados);
-        setChamados(Array.isArray(dados) ? ordenarMaisRecentes(dados) : []);
+      // Monta um mapa de usuários para garantir foto e dados completos em cada requisição
+      const mapaUsuarios = new Map();
+      if (resUsu.status === "fulfilled" && resUsu.value.ok) {
+        try {
+          const listaUsuarios = await resUsu.value.json();
+          if (Array.isArray(listaUsuarios)) {
+            listaUsuarios.forEach((u) => {
+              if (u?.id !== undefined && u?.id !== null) {
+                mapaUsuarios.set(`id:${u.id}`, u);
+              }
+              if (u?.matricula) {
+                mapaUsuarios.set(`mat:${u.matricula}`, u);
+              }
+            });
+          }
+        } catch {
+          // Segue apenas com os dados vindos de /requisicoes
+        }
+      }
+
+      if (resReq.status === "fulfilled" && resReq.value.ok) {
+        const dados = await resReq.value.json();
+        const lista = Array.isArray(dados) ? dados : [];
+        const enriquecidos = lista.map((item) => {
+          const uItem = item.usuario || {};
+          const uid = uItem.id ?? item.usuarioId;
+          const uCompleto =
+            (uid !== undefined && uid !== null
+              ? mapaUsuarios.get(`id:${uid}`)
+              : null) ||
+            (uItem.matricula
+              ? mapaUsuarios.get(`mat:${uItem.matricula}`)
+              : null);
+
+          if (!uCompleto) return item;
+          return {
+            ...item,
+            usuario: {
+              ...uCompleto,
+              ...uItem,
+              fotoUrl:
+                obterFotoUsuario(uItem) || obterFotoUsuario(uCompleto) || null,
+            },
+          };
+        });
+
+        setChamados(ordenarMaisRecentes(enriquecidos));
       } else {
-        console.error("A API retornou um erro:", resposta.status);
-        Alert.alert("Erro", "Não foi possível carregar as requisições.");
+        notify("error", "Erro", "Não foi possível carregar as requisições.");
       }
     } catch (erro) {
       console.error("Erro ao conectar com o back-end:", erro);
-      Alert.alert("Erro de conexão", "Não foi possível carregar as requisições.");
+      notify("error", "Erro de conexão", "Não foi possível carregar as requisições.");
     } finally {
       setCarregando(false);
     }
@@ -848,7 +1223,7 @@ function HomeScreen({ onNavigate, usuarioLogado, onLogout }) {
 
   const salvarAnalise = async () => {
     if (!requisicaoSelecionada?.id || !usuarioLogado?.id) {
-      Alert.alert("Erro", "Não foi possível identificar a requisição ou o usuário.");
+      notify("error", "Erro", "Não foi possível identificar a requisição ou o usuário.");
       return;
     }
 
@@ -892,16 +1267,17 @@ function HomeScreen({ onNavigate, usuarioLogado, onLogout }) {
           prev.map((c) => (c.id === atualizada.id ? atualizada : c))
         );
         setRequisicaoSelecionada(null);
-        Alert.alert("Sucesso", "Status da solicitação atualizado!");
+        notify("success", "Sucesso", "Status da solicitação atualizado.");
       } else {
-        Alert.alert(
+        notify(
+          "error",
           "Não foi possível atualizar",
           texto || "Verifique suas permissões e tente novamente."
         );
       }
     } catch (erro) {
       console.error("Erro ao atualizar status:", erro);
-      Alert.alert("Erro de conexão", "Não foi possível conectar ao servidor.");
+      notify("error", "Erro de conexão", "Não foi possível conectar ao servidor.");
     } finally {
       setSalvandoAnalise(false);
     }
@@ -980,7 +1356,6 @@ function HomeScreen({ onNavigate, usuarioLogado, onLogout }) {
           </TouchableOpacity>
         </View>
 
-        {/* Filtro rápido por status */}
         <ScrollView
           horizontal
           showsHorizontalScrollIndicator={false}
@@ -1028,7 +1403,6 @@ function HomeScreen({ onNavigate, usuarioLogado, onLogout }) {
         </View>
       </ScrollView>
 
-      {/* Modal de Detalhes / Análise de Solicitação */}
       <Modal
         visible={!!requisicaoSelecionada}
         transparent
@@ -1058,14 +1432,26 @@ function HomeScreen({ onNavigate, usuarioLogado, onLogout }) {
                 </Text>
 
                 <Text style={styles.modalMetaLabel}>Solicitante</Text>
-                <Text style={styles.modalMetaValue}>
-                  {requisicaoSelecionada.usuario?.nome || "Não informado"}
-                  {requisicaoSelecionada.usuario?.tipoUsuario
-                    ? ` (${formatarTipoUsuario(
-                        requisicaoSelecionada.usuario.tipoUsuario
-                      )})`
-                    : ""}
-                </Text>
+                <View style={styles.modalAuthorRow}>
+                  <AvatarUsuario
+                    usuario={requisicaoSelecionada.usuario}
+                    size={40}
+                  />
+                  <View style={styles.modalAuthorInfo}>
+                    <Text style={styles.modalAuthorName}>
+                      {requisicaoSelecionada.usuario?.nome || "Não informado"}
+                    </Text>
+                    <Text style={styles.modalAuthorSub}>
+                      {formatarTipoUsuario(
+                        requisicaoSelecionada.usuario?.tipoUsuario
+                      )}
+                      {requisicaoSelecionada.usuario?.tipoUsuario === "ALUNO" &&
+                      requisicaoSelecionada.usuario?.turma?.nome
+                        ? ` • ${requisicaoSelecionada.usuario.turma.nome}`
+                        : ""}
+                    </Text>
+                  </View>
+                </View>
 
                 <Text style={styles.modalMetaLabel}>Data</Text>
                 <Text style={styles.modalMetaValue}>
@@ -1179,34 +1565,83 @@ function HomeScreen({ onNavigate, usuarioLogado, onLogout }) {
 
 // ---------- Perfil do usuário ----------
 
-function UsuarioScreen({ onNavigate, usuarioLogado, onAtualizarUsuario }) {
+function UsuarioScreen({
+  onNavigate,
+  usuarioLogado,
+  onAtualizarUsuario,
+  notify,
+  customBackRef,
+}) {
   const [editando, setEditando] = useState(false);
   const [nome, setNome] = useState(usuarioLogado?.nome || "Usuário");
-  const [matricula, setMatricula] = useState(usuarioLogado?.matricula || "");
-  const [email, setEmail] = useState(usuarioLogado?.email || "");
   const [senha, setSenha] = useState("");
   const [fotoLocal, setFotoLocal] = useState(null);
+  const [fotoCacheBust, setFotoCacheBust] = useState(null);
   const [salvandoFoto, setSalvandoFoto] = useState(false);
   const [salvandoDados, setSalvandoDados] = useState(false);
 
+  const matriculaFixa = usuarioLogado?.matricula || "";
+  const cradtValor = obterCradt(usuarioLogado);
+  const especialidadeValor = obterEspecialidade(usuarioLogado);
+
   const fotoServidor = resolverUrlImagem(
-    usuarioLogado?.fotoUrl || usuarioLogado?.foto || usuarioLogado?.imagem
+    obterFotoUsuario(usuarioLogado),
+    fotoCacheBust
   );
   const avatarAtual = fotoLocal || fotoServidor;
 
   useEffect(() => {
     if (usuarioLogado) {
       setNome(usuarioLogado.nome || "Usuário");
-      setMatricula(usuarioLogado.matricula || "");
-      setEmail(usuarioLogado.email || "");
     }
   }, [usuarioLogado]);
 
+  // Se estiver editando o perfil, o botão Voltar do celular cancela a edição em vez de sair
+  useEffect(() => {
+    if (!customBackRef) return;
+    customBackRef.current = () => {
+      if (editando) {
+        if (!salvandoDados) {
+          setNome(usuarioLogado?.nome || "Usuário");
+          setSenha("");
+          setEditando(false);
+        }
+        return true;
+      }
+      return false;
+    };
+    return () => {
+      customBackRef.current = null;
+    };
+  }, [customBackRef, editando, salvandoDados, usuarioLogado]);
+
+  // Garante que os dados completos (incluindo CRADT de professores) sejam carregados do servidor
+  useEffect(() => {
+    let ativo = true;
+
+    async function sincronizarPerfil() {
+      if (!usuarioLogado?.id && !usuarioLogado?.matricula) return;
+      const completos = await buscarDetalhesCompletosUsuario(usuarioLogado);
+      if (ativo && completos) {
+        onAtualizarUsuario((prev) => ({
+          ...(prev || {}),
+          ...completos,
+        }));
+      }
+    }
+
+    sincronizarPerfil();
+    return () => {
+      ativo = false;
+    };
+  }, []);
+
   const enviarFotoParaBackend = async (asset) => {
     if (!usuarioLogado?.id) {
-      Alert.alert(
-        "Imagem selecionada",
-        "A imagem foi carregada na tela, mas o ID do usuário não foi retornado pelo login."
+      notify(
+        "warning",
+        "Sessão incompleta",
+        "O ID do usuário não foi encontrado. Faça login novamente."
       );
       return;
     }
@@ -1214,35 +1649,13 @@ function UsuarioScreen({ onNavigate, usuarioLogado, onAtualizarUsuario }) {
     setSalvandoFoto(true);
 
     try {
-      const uri = asset.uri;
-      const extensao = uri.split(".").pop()?.toLowerCase() || "jpg";
-      const mimeType =
-        asset.mimeType || (extensao === "png" ? "image/png" : "image/jpeg");
-
-      const formData = new FormData();
-      formData.append("foto", {
-        uri: Platform.OS === "ios" ? uri.replace("file://", "") : uri,
-        name: `usuario_${usuarioLogado.id}.${extensao}`,
-        type: mimeType,
-      });
-
-      const resposta = await fetch(
-        `${API_URL}/usuarios/${usuarioLogado.id}/foto`,
-        {
-          method: "PUT",
-          headers: {
-            Accept: "application/json",
-          },
-          body: formData,
-        }
-      );
+      const resposta = await uploadFotoPerfil(usuarioLogado.id, asset);
 
       if (resposta.ok) {
-        const texto = await resposta.text();
         let atualizado = { ...usuarioLogado };
 
         try {
-          const json = JSON.parse(texto);
+          const json = JSON.parse(resposta.text);
           if (json && typeof json === "object") {
             atualizado = { ...atualizado, ...json };
           }
@@ -1250,25 +1663,31 @@ function UsuarioScreen({ onNavigate, usuarioLogado, onAtualizarUsuario }) {
           // Backend retornou apenas confirmação em texto
         }
 
+        // Busca o perfil atualizado caso o endpoint de foto não devolva o JSON completo
+        if (!atualizado.fotoUrl && !atualizado.foto && !atualizado.imagem) {
+          atualizado = await buscarDetalhesCompletosUsuario(atualizado);
+        }
+
         onAtualizarUsuario(atualizado);
+        setFotoCacheBust(Date.now());
         setFotoLocal(null);
-        Alert.alert("Sucesso", "Foto de perfil atualizada com sucesso!");
+        notify("success", "Foto atualizada", "Sua imagem de perfil foi salva.");
       } else {
-        const erroTexto = await resposta.text();
-        console.error("Erro ao enviar foto:", resposta.status, erroTexto);
+        console.error("Erro ao enviar foto:", resposta.status, resposta.text);
         setFotoLocal(null);
-        Alert.alert(
+        notify(
+          "error",
           "Erro ao atualizar foto",
-          erroTexto ||
-            `O servidor respondeu com status ${resposta.status}. Verifique o endpoint /usuarios/{id}/foto.`
+          resposta.text || `O servidor respondeu com status ${resposta.status}.`
         );
       }
     } catch (erro) {
       console.error("Erro de conexão ao enviar foto:", erro);
       setFotoLocal(null);
-      Alert.alert(
-        "Erro de conexão",
-        "Não foi possível enviar a imagem para o servidor."
+      notify(
+        "error",
+        "Erro ao enviar foto",
+        erro?.message || "Não foi possível enviar a imagem para o servidor."
       );
     } finally {
       setSalvandoFoto(false);
@@ -1276,14 +1695,17 @@ function UsuarioScreen({ onNavigate, usuarioLogado, onAtualizarUsuario }) {
   };
 
   const escolherImagem = async () => {
-    const permissao = await ImagePicker.requestMediaLibraryPermissionsAsync();
+    if (Platform.OS !== "web") {
+      const permissao = await ImagePicker.requestMediaLibraryPermissionsAsync();
 
-    if (!permissao.granted) {
-      Alert.alert(
-        "Permissão necessária",
-        "Autorize o acesso à galeria para alterar sua foto de perfil."
-      );
-      return;
+      if (!permissao.granted) {
+        notify(
+          "warning",
+          "Permissão necessária",
+          "Autorize o acesso à galeria para alterar sua foto de perfil."
+        );
+        return;
+      }
     }
 
     const resultado = await ImagePicker.launchImageLibraryAsync({
@@ -1293,7 +1715,11 @@ function UsuarioScreen({ onNavigate, usuarioLogado, onAtualizarUsuario }) {
       quality: 0.7,
     });
 
-    if (!resultado.canceled && resultado.assets && resultado.assets.length > 0) {
+    if (
+      !resultado.canceled &&
+      resultado.assets &&
+      resultado.assets.length > 0
+    ) {
       const asset = resultado.assets[0];
       setFotoLocal(asset.uri);
       await enviarFotoParaBackend(asset);
@@ -1301,31 +1727,32 @@ function UsuarioScreen({ onNavigate, usuarioLogado, onAtualizarUsuario }) {
   };
 
   const salvarAlteracoes = async () => {
-    if (!nome.trim() || !matricula.trim()) {
-      Alert.alert("Atenção", "Nome e matrícula não podem ficar vazios.");
+    if (!nome.trim()) {
+      notify("warning", "Atenção", "O nome não pode ficar vazio.");
       return;
     }
 
     if (senha && !verificarRequisitosSenha(senha).valida) {
-      Alert.alert(
+      notify(
+        "error",
         "Senha inválida",
-        "A nova senha deve ter exatamente 8 caracteres (sem espaços), contendo pelo menos 1 letra, 1 número e 1 caractere especial."
+        "A nova senha deve ter exatamente 8 caracteres (sem espaços), com letra, número e caractere especial."
       );
       return;
     }
 
     if (!usuarioLogado?.id) {
-      Alert.alert("Erro", "ID do usuário não encontrado na sessão.");
+      notify("error", "Erro", "ID do usuário não encontrado na sessão.");
       return;
     }
 
     setSalvandoDados(true);
 
     try {
+      // A matrícula permanece sempre igual à cadastrada na conta
       const payload = {
         nome: nome.trim(),
-        matricula: matricula.trim(),
-        email: email.trim(),
+        matricula: matriculaFixa,
       };
 
       if (senha) {
@@ -1347,7 +1774,10 @@ function UsuarioScreen({ onNavigate, usuarioLogado, onAtualizarUsuario }) {
         try {
           const json = JSON.parse(texto);
           if (json && typeof json === "object") {
-            usuarioAtualizado = { ...usuarioAtualizado, ...json };
+            usuarioAtualizado = {
+              ...usuarioAtualizado,
+              ...json,
+            };
           }
         } catch {
           // Resposta sem JSON
@@ -1356,17 +1786,18 @@ function UsuarioScreen({ onNavigate, usuarioLogado, onAtualizarUsuario }) {
         onAtualizarUsuario(usuarioAtualizado);
         setSenha("");
         setEditando(false);
-        Alert.alert("Sucesso", "Dados do usuário atualizados!");
+        notify("success", "Sucesso", "Dados do usuário atualizados.");
       } else {
         const erroTexto = await resposta.text();
-        Alert.alert(
+        notify(
+          "error",
           "Erro ao salvar",
           erroTexto || "Não foi possível atualizar os dados."
         );
       }
     } catch (erro) {
       console.error("Erro ao atualizar usuário:", erro);
-      Alert.alert("Erro de conexão", "Não foi possível conectar ao servidor.");
+      notify("error", "Erro de conexão", "Não foi possível conectar ao servidor.");
     } finally {
       setSalvandoDados(false);
     }
@@ -1374,8 +1805,6 @@ function UsuarioScreen({ onNavigate, usuarioLogado, onAtualizarUsuario }) {
 
   const cancelarEdicao = () => {
     setNome(usuarioLogado?.nome || "Usuário");
-    setMatricula(usuarioLogado?.matricula || "");
-    setEmail(usuarioLogado?.email || "");
     setSenha("");
     setEditando(false);
   };
@@ -1445,30 +1874,22 @@ function UsuarioScreen({ onNavigate, usuarioLogado, onAtualizarUsuario }) {
               />
 
               <Campo
-                label="Matrícula"
-                value={matricula}
-                onChangeText={setMatricula}
-                placeholder="Digite sua matrícula"
+                label="Matrícula (não alterável)"
+                value={matriculaFixa}
+                placeholder="Matrícula"
                 icon="card-outline"
+                editable={false}
               />
 
               <Campo
-                label="E-mail"
-                value={email}
-                onChangeText={setEmail}
-                placeholder="Digite seu e-mail"
-                icon="mail-outline"
+                label="Nova Senha (opcional - 8 caracteres)"
+                value={senha}
+                onChangeText={setSenha}
+                placeholder="Deixe em branco para manter a atual"
+                secureTextEntry
+                icon="lock-closed-outline"
+                erro={senha.length > 8}
               />
-
-              <Campo
-  label="Nova Senha (opcional - 8 caracteres)"
-  value={senha}
-  onChangeText={setSenha}
-  placeholder="Deixe em branco para manter a atual"
-  secureTextEntry
-  icon="lock-closed-outline"
-  erro={senha.length > 8}
-/>
 
               {senha.length > 0 && <RequisitosSenha senha={senha} />}
 
@@ -1535,20 +1956,7 @@ function UsuarioScreen({ onNavigate, usuarioLogado, onAtualizarUsuario }) {
                 <View style={styles.infoContent}>
                   <Text style={styles.infoLabel}>Matrícula</Text>
                   <Text style={styles.infoValue}>
-                    {matricula || "Não informada"}
-                  </Text>
-                </View>
-              </View>
-
-              <View style={styles.infoRow}>
-                <View style={styles.infoIcon}>
-                  <Ionicons name="mail-outline" size={20} color="#3F6FE5" />
-                </View>
-
-                <View style={styles.infoContent}>
-                  <Text style={styles.infoLabel}>E-mail</Text>
-                  <Text style={styles.infoValue}>
-                    {email || "Não informado"}
+                    {matriculaFixa || "Não informada"}
                   </Text>
                 </View>
               </View>
@@ -1581,7 +1989,7 @@ function UsuarioScreen({ onNavigate, usuarioLogado, onAtualizarUsuario }) {
                   <View style={styles.infoContent}>
                     <Text style={styles.infoLabel}>CRADT</Text>
                     <Text style={styles.infoValue}>
-                      {usuarioLogado?.cradt || "Não informado"}
+                      {cradtValor || "Não informado"}
                     </Text>
                   </View>
                 </View>
@@ -1600,9 +2008,7 @@ function UsuarioScreen({ onNavigate, usuarioLogado, onAtualizarUsuario }) {
                   <View style={styles.infoContent}>
                     <Text style={styles.infoLabel}>Especialidade</Text>
                     <Text style={styles.infoValue}>
-                      {formatarEspecialidade(
-                        usuarioLogado?.especialidadeTecnico
-                      )}
+                      {formatarEspecialidade(especialidadeValor)}
                     </Text>
                   </View>
                 </View>
@@ -1627,7 +2033,7 @@ function UsuarioScreen({ onNavigate, usuarioLogado, onAtualizarUsuario }) {
 
 // ---------- Nova requisição ----------
 
-function NovaRequisicaoScreen({ onNavigate, usuarioLogado }) {
+function NovaRequisicaoScreen({ onNavigate, usuarioLogado, notify }) {
   const [tipo, setTipo] = useState("");
   const [titulo, setTitulo] = useState("");
   const [descricao, setDescricao] = useState("");
@@ -1636,12 +2042,13 @@ function NovaRequisicaoScreen({ onNavigate, usuarioLogado }) {
 
   const enviarRequisicao = async () => {
     if (!tipo || !titulo.trim() || !descricao.trim()) {
-      mostrarAlerta("Atenção", "Preencha o tipo, título e descrição.");
+      notify("warning", "Atenção", "Preencha o tipo, título e descrição.");
       return;
     }
 
     if (!usuarioLogado?.id) {
-      mostrarAlerta(
+      notify(
+        "error",
         "Sessão inválida",
         "Não foi possível identificar o usuário logado. Faça login novamente."
       );
@@ -1670,23 +2077,23 @@ function NovaRequisicaoScreen({ onNavigate, usuarioLogado }) {
       });
 
       const resultado = await resposta.text();
-      console.log("Resposta ao criar requisição:", resposta.status, resultado);
 
       if (resposta.ok) {
-        mostrarAlerta("Sucesso", "Requisição criada com sucesso!", () =>
-          onNavigate("home")
-        );
+        notify("success", "Sucesso", "Requisição criada com sucesso.");
+        onNavigate("home");
       } else {
-        mostrarAlerta(
+        notify(
+          "error",
           "Erro ao enviar",
           resultado || `O servidor retornou erro ${resposta.status}.`
         );
       }
     } catch (erro) {
       console.error("Erro ao enviar requisição:", erro);
-      mostrarAlerta(
+      notify(
+        "error",
         "Erro de conexão",
-        "Não foi possível conectar ao servidor. Verifique se o Spring Boot está rodando."
+        "Não foi possível conectar ao servidor no Railway."
       );
     } finally {
       setEnviando(false);
@@ -1725,6 +2132,7 @@ function NovaRequisicaoScreen({ onNavigate, usuarioLogado }) {
             <Picker
               selectedValue={tipo}
               onValueChange={(itemValue) => setTipo(itemValue)}
+              mode="dropdown"
               style={styles.picker}
               dropdownIconColor="#40454D"
             >
@@ -1732,6 +2140,7 @@ function NovaRequisicaoScreen({ onNavigate, usuarioLogado }) {
                 label="Selecione um tipo..."
                 value=""
                 color="#9AA0A6"
+                style={{ fontSize: 13 }}
               />
               {TIPOS_REQUISICAO.map((item) => (
                 <Picker.Item
@@ -1739,6 +2148,7 @@ function NovaRequisicaoScreen({ onNavigate, usuarioLogado }) {
                   label={item.label}
                   value={item.valor}
                   color="#292D32"
+                  style={{ fontSize: 13 }}
                 />
               ))}
             </Picker>
@@ -1794,26 +2204,106 @@ function NovaRequisicaoScreen({ onNavigate, usuarioLogado }) {
 export default function App() {
   const [currentScreen, setCurrentScreen] = useState("login");
   const [usuarioLogado, setUsuarioLogado] = useState(null);
+  const [toast, setToast] = useState(null);
+  const toastTimer = useRef(null);
+  const customBackRef = useRef(null);
+  const ultimoVoltarRef = useRef(0);
+
+  const notify = (tipo, titulo, mensagem = "") => {
+    if (toastTimer.current) clearTimeout(toastTimer.current);
+    setToast({ tipo, titulo, mensagem });
+    toastTimer.current = setTimeout(() => {
+      setToast(null);
+    }, 4000);
+  };
+
+  useEffect(() => {
+    return () => {
+      if (toastTimer.current) clearTimeout(toastTimer.current);
+    };
+  }, []);
+
+  // Controla o botão físico/sistema de "Voltar" do Android para navegar entre telas sem fechar o app
+  useEffect(() => {
+    if (Platform.OS !== "android") return;
+
+    const aoPressionarVoltar = () => {
+      // 1) Ações internas prioritárias (ex.: fechar modal ou cancelar edição de perfil)
+      if (customBackRef.current && customBackRef.current()) {
+        return true;
+      }
+
+      // 2) Volta para a tela anterior dentro do aplicativo
+      if (currentScreen === "usuario" || currentScreen === "novaRequisicao") {
+        setCurrentScreen("home");
+        return true;
+      }
+
+      if (currentScreen === "cadastro") {
+        setCurrentScreen("login");
+        return true;
+      }
+
+      // 3) Nas telas principais (home/login), exige dois toques seguidos para sair do app
+      const agora = Date.now();
+      if (agora - ultimoVoltarRef.current < 2000) {
+        return false;
+      }
+
+      ultimoVoltarRef.current = agora;
+      notify(
+        "info",
+        "Sair do aplicativo",
+        "Pressione voltar novamente para sair."
+      );
+      return true;
+    };
+
+    const subscription = BackHandler.addEventListener(
+      "hardwareBackPress",
+      aoPressionarVoltar
+    );
+
+    return () => subscription.remove();
+  }, [currentScreen]);
 
   const handleLogout = () => {
     setUsuarioLogado(null);
     setCurrentScreen("login");
+    notify("info", "Sessão encerrada", "Você saiu da sua conta.");
   };
 
+  const RootContainer = Platform.OS === "ios" ? KeyboardAvoidingView : View;
+  const rootProps =
+    Platform.OS === "ios"
+      ? { style: { flex: 1 }, behavior: "padding" }
+      : { style: { flex: 1 } };
+
   return (
-    <KeyboardAvoidingView
-      style={{ flex: 1 }}
-      behavior={Platform.OS === "ios" ? "padding" : "height"}
-    >
+    <RootContainer {...rootProps}>
+      <StatusBar
+        barStyle={
+          currentScreen === "login" || currentScreen === "cadastro"
+            ? "dark-content"
+            : "light-content"
+        }
+        backgroundColor={
+          currentScreen === "login" || currentScreen === "cadastro"
+            ? "#F7F9FC"
+            : "#3F6FE5"
+        }
+      />
+
       {currentScreen === "login" && (
         <LoginScreen
           onNavigate={setCurrentScreen}
           onLoginSuccess={setUsuarioLogado}
+          notify={notify}
         />
       )}
 
       {currentScreen === "cadastro" && (
-        <CadastroScreen onNavigate={setCurrentScreen} />
+        <CadastroScreen onNavigate={setCurrentScreen} notify={notify} />
       )}
 
       {currentScreen === "home" && (
@@ -1821,6 +2311,8 @@ export default function App() {
           onNavigate={setCurrentScreen}
           usuarioLogado={usuarioLogado}
           onLogout={handleLogout}
+          notify={notify}
+          customBackRef={customBackRef}
         />
       )}
 
@@ -1829,19 +2321,38 @@ export default function App() {
           onNavigate={setCurrentScreen}
           usuarioLogado={usuarioLogado}
           onAtualizarUsuario={setUsuarioLogado}
+          notify={notify}
+          customBackRef={customBackRef}
         />
       )}
 
-{currentScreen === "novaRequisicao" && (
+      {currentScreen === "novaRequisicao" && (
         <NovaRequisicaoScreen
           onNavigate={setCurrentScreen}
           usuarioLogado={usuarioLogado}
+          notify={notify}
         />
-      )}    </KeyboardAvoidingView>
+      )}
+
+      <ToastBanner
+        toast={toast}
+        onClose={() => setToast(null)}
+        abaixoDoHeader={
+          currentScreen !== "login" && currentScreen !== "cadastro"
+        }
+      />
+    </RootContainer>
   );
 }
 
 // ---------- Estilos ----------
+
+const HEADER_TOP_PADDING =
+  Platform.OS === "android"
+    ? (StatusBar.currentHeight || 28) + 12
+    : Platform.OS === "ios"
+    ? 48
+    : 16;
 
 const styles = StyleSheet.create({
   screen: {
@@ -1853,6 +2364,7 @@ const styles = StyleSheet.create({
     flexGrow: 1,
     justifyContent: "center",
     padding: 20,
+    paddingTop: Platform.OS === "android" ? 44 : 20,
   },
 
   card: {
@@ -1898,6 +2410,74 @@ const styles = StyleSheet.create({
     marginBottom: 24,
   },
 
+  // Toast de notificações internas
+  toastWrapper: {
+    position: "absolute",
+    top: Platform.OS === "web" ? 20 : HEADER_TOP_PADDING + 10,
+    left: 16,
+    right: 16,
+    alignItems: "center",
+    zIndex: 99999,
+    elevation: 24,
+  },
+
+  toastWrapperComHeader: {
+    top: Platform.OS === "web" ? 84 : HEADER_TOP_PADDING + 64,
+  },
+
+  toastCard: {
+    width: "100%",
+    maxWidth: 400,
+    borderRadius: 12,
+    paddingHorizontal: 14,
+    paddingVertical: 12,
+    flexDirection: "row",
+    alignItems: "flex-start",
+    gap: 10,
+    shadowColor: "#000",
+    shadowOffset: { width: 0, height: 8 },
+    shadowOpacity: 0.22,
+    shadowRadius: 16,
+    elevation: 24,
+  },
+
+  smallAvatar: {
+    backgroundColor: "#EAF0FF",
+    borderWidth: 1.5,
+    borderColor: "#D6E2FF",
+    alignItems: "center",
+    justifyContent: "center",
+    overflow: "hidden",
+  },
+
+  smallAvatarImage: {
+    width: "100%",
+    height: "100%",
+    resizeMode: "cover",
+  },
+
+  smallAvatarInitials: {
+    color: "#3F6FE5",
+    fontWeight: "700",
+  },
+
+  toastTitle: {
+    color: "#FFFFFF",
+    fontSize: 13,
+    fontWeight: "700",
+  },
+
+  toastMessage: {
+    color: "rgba(255,255,255,0.86)",
+    fontSize: 12,
+    marginTop: 2,
+    lineHeight: 17,
+  },
+
+  toastCloseBtn: {
+    padding: 2,
+  },
+
   roleSelectorRow: {
     flexDirection: "row",
     gap: 8,
@@ -1940,6 +2520,10 @@ const styles = StyleSheet.create({
     marginBottom: 6,
   },
 
+  labelErro: {
+    color: "#DC2626",
+  },
+
   inputContainer: {
     height: 46,
     borderWidth: 1,
@@ -1948,6 +2532,16 @@ const styles = StyleSheet.create({
     flexDirection: "row",
     alignItems: "center",
     backgroundColor: "#FFFFFF",
+  },
+
+  inputContainerDisabled: {
+    backgroundColor: "#F1F5F9",
+    borderColor: "#E2E8F0",
+  },
+
+  inputContainerErro: {
+    borderColor: "#DC2626",
+    backgroundColor: "#FEF2F2",
   },
 
   inputContainerMultiline: {
@@ -1975,6 +2569,10 @@ const styles = StyleSheet.create({
     paddingRight: 12,
   },
 
+  inputDisabled: {
+    color: "#64748B",
+  },
+
   inputMultiline: {
     paddingTop: 0,
     paddingBottom: 10,
@@ -1991,6 +2589,11 @@ const styles = StyleSheet.create({
     gap: 5,
   },
 
+  passwordRulesBoxErro: {
+    borderColor: "#FCA5A5",
+    backgroundColor: "#FEF2F2",
+  },
+
   passwordRuleRow: {
     flexDirection: "row",
     alignItems: "center",
@@ -2004,6 +2607,11 @@ const styles = StyleSheet.create({
 
   passwordRuleTextOk: {
     color: "#065F46",
+    fontWeight: "600",
+  },
+
+  passwordRuleTextErro: {
+    color: "#DC2626",
     fontWeight: "600",
   },
 
@@ -2089,13 +2697,14 @@ const styles = StyleSheet.create({
   },
 
   headerBar: {
-    height: 64,
+    minHeight: 88,
     backgroundColor: "#3F6FE5",
     flexDirection: "row",
     alignItems: "center",
     justifyContent: "space-between",
     paddingHorizontal: 20,
-    paddingTop: 10,
+    paddingTop: HEADER_TOP_PADDING,
+    paddingBottom: 14,
     elevation: 4,
   },
 
@@ -2310,7 +2919,21 @@ const styles = StyleSheet.create({
     fontSize: 14,
     fontWeight: "600",
     color: "#202124",
-    marginBottom: 12,
+    marginBottom: 10,
+  },
+
+  cardAuthorRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 8,
+    marginBottom: 10,
+  },
+
+  cardAuthorName: {
+    flex: 1,
+    fontSize: 12,
+    fontWeight: "600",
+    color: "#40454D",
   },
 
   cardFooter: {
@@ -2383,6 +3006,35 @@ const styles = StyleSheet.create({
     marginTop: 2,
   },
 
+  modalAuthorRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 10,
+    marginTop: 6,
+    marginBottom: 4,
+    padding: 10,
+    borderRadius: 10,
+    backgroundColor: "#F7F9FC",
+    borderWidth: 1,
+    borderColor: "#E8ECF4",
+  },
+
+  modalAuthorInfo: {
+    flex: 1,
+  },
+
+  modalAuthorName: {
+    fontSize: 14,
+    fontWeight: "700",
+    color: "#202124",
+  },
+
+  modalAuthorSub: {
+    fontSize: 12,
+    color: "#777E87",
+    marginTop: 2,
+  },
+
   statusButtonsRow: {
     flexDirection: "row",
     gap: 8,
@@ -2412,13 +3064,14 @@ const styles = StyleSheet.create({
   },
 
   innerHeader: {
-    height: 64,
+    minHeight: 88,
     backgroundColor: "#3F6FE5",
     flexDirection: "row",
     alignItems: "center",
     justifyContent: "space-between",
     paddingHorizontal: 20,
-    paddingTop: 10,
+    paddingTop: HEADER_TOP_PADDING,
+    paddingBottom: 14,
     elevation: 4,
   },
 
@@ -2631,17 +3284,20 @@ const styles = StyleSheet.create({
   },
 
   pickerContainer: {
-    height: 46,
+    minHeight: 54,
     borderWidth: 1,
     borderColor: "#E0E3E8",
     borderRadius: 8,
     backgroundColor: "#FFFFFF",
     marginBottom: 14,
+    paddingHorizontal: 4,
     justifyContent: "center",
+    overflow: "hidden",
   },
 
   picker: {
-    height: "100%",
+    height: 54,
     width: "100%",
+    color: "#292D32",
   },
 });
